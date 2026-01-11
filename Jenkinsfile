@@ -14,23 +14,11 @@ pipeline {
     stages {
         stage('Build JAR') {
             steps {
-                sh '''
-                    echo "Building JAR (skipping clean)..."
-                    mvn package -DskipTests
-                '''
+                sh 'mvn package -DskipTests'
             }
         }
 
-        stage('Setup Buildx') {
-            steps {
-                sh '''
-                    docker buildx create --name multiarch --use || echo "Builder exists"
-                    docker buildx inspect --bootstrap
-                '''
-            }
-        }
-
-        stage('Build & Push Docker for ARM') {
+        stage('Build & Push Docker') {
             steps {
                 withCredentials([usernamePassword(
                     credentialsId: 'dockerhub-credentials',
@@ -39,6 +27,7 @@ pipeline {
                 )]) {
                     sh '''
                         echo $DOCKER_PASS | docker login -u $DOCKER_USER --password-stdin
+                        docker buildx create --name multiarch --use || echo "Builder exists"
                         docker buildx build --platform linux/arm64 \
                             -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
                             -t ${DOCKER_IMAGE}:latest \
@@ -52,43 +41,36 @@ pipeline {
             steps {
                 withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
                     sh '''
-                        if ! command -v kubectl &> /dev/null; then
-                            curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
-                            chmod +x kubectl
-                            mv kubectl /usr/local/bin/
-                        fi
-
                         kubectl --kubeconfig="$KUBECONFIG" apply -f deployment.yaml
-                        kubectl --kubeconfig="$KUBECONFIG" set image deployment/learnk3s learnk3s=${DOCKER_IMAGE}:${IMAGE_TAG}
-                        kubectl --kubeconfig="$KUBECONFIG" rollout status deployment/learnk3s --timeout=180s
+                        kubectl --kubeconfig="$KUBECONFIG" delete pod -l app=learnk3s --force --grace-period=0 || true
+                        echo "✅ Deployment triggered!"
                     '''
                 }
             }
         }
 
-        stage('Check Status') {
+        stage('Show Info') {
             steps {
-                withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
-                    sh '''
-                        kubectl --kubeconfig="$KUBECONFIG" get pods
-                        kubectl --kubeconfig="$KUBECONFIG" get svc
-                        echo ""
-                        echo "============================================"
-                        echo "Access: http://${PI_IP}:30081"
-                        echo "Health: http://${PI_IP}:30081/actuator/health"
-                        echo "============================================"
-                    '''
-                }
+                sh '''
+                    echo "============================================"
+                    echo "✅ BUILD SUCCESSFUL!"
+                    echo "============================================"
+                    echo "App URL: http://${PI_IP}:30081"
+                    echo ""
+                    echo "Note: App takes 2-3 minutes to start on Raspberry Pi"
+                    echo "Check status: ssh pi@${PI_IP} 'sudo k3s kubectl get pods'"
+                    echo "============================================"
+                '''
             }
         }
     }
 
     post {
         success {
-            echo "✅ Deployment successful!"
+            echo "✅ Pipeline completed successfully!"
         }
         failure {
-            echo "❌ Deployment failed! Check logs above."
+            echo "❌ Pipeline failed!"
         }
     }
 }

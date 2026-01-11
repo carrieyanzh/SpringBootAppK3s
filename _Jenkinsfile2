@@ -1,0 +1,98 @@
+pipeline {
+    agent any
+
+    tools {
+        maven 'Maven3'
+    }
+
+    environment {
+        DOCKER_IMAGE = 'carrieyanzh/learnk3s'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        PI_IP = '192.168.1.122'
+    }
+
+    stages {
+        stage('Build JAR') {
+            steps {
+                sh '''
+                    echo "Building JAR (skipping clean)..."
+                    mvn package -DskipTests
+                '''
+            }
+        }
+
+        stage('Setup Buildx') {
+            steps {
+                sh '''
+                    docker buildx create --name multiarch --use || echo "Builder exists"
+                    docker buildx inspect --bootstrap
+                '''
+            }
+        }
+
+        stage('Build & Push Docker for ARM') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    sh '''
+                        echo $DOCKER_PASS | docker login -u $DOCKER_USER --password-stdin
+                        docker buildx build --platform linux/arm64 \
+                            -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
+                            -t ${DOCKER_IMAGE}:latest \
+                            --push .
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to K3s') {
+            steps {
+                withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        # Apply deployment
+                        kubectl --kubeconfig="$KUBECONFIG" apply -f deployment.yaml
+
+                        # Delete old pods to force immediate recreation with new image
+                        kubectl --kubeconfig="$KUBECONFIG" delete pod --selector=app=learnk3s --force --grace-period=0 || true
+
+                        # Wait a moment for pod deletion
+                        sleep 5
+
+                        # Wait for new pod to be ready (with longer timeout)
+                        kubectl --kubeconfig="$KUBECONFIG" wait --for=condition=ready pod --selector=app=learnk3s --timeout=300s
+                    '''
+                }
+            }
+        }
+
+
+
+        stage('Check Status') {
+            steps {
+                withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        kubectl --kubeconfig="$KUBECONFIG" get pods
+                        kubectl --kubeconfig="$KUBECONFIG" get svc
+                        echo ""
+                        echo "============================================"
+                        echo "Access: http://${PI_IP}:30081"
+                        echo "Health: http://${PI_IP}:30081/actuator/health"
+                        echo "============================================"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ Deployment successful!"
+        }
+        failure {
+            echo "❌ Deployment failed! Check logs above."
+        }
+    }
+}
