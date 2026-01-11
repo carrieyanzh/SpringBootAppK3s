@@ -1,0 +1,67 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_IMAGE = 'carrieyanzh/learnk3s'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        PI_IP = '192.168.1.122'  // Raspberry Pi IP
+    }
+
+    stages {
+        stage('Build JAR') {
+            steps {
+                bat 'mvn clean package'
+            }
+        }
+
+        stage('Build Docker') {
+            steps {
+                bat """
+                    docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} .
+                    docker tag ${DOCKER_IMAGE}:${IMAGE_TAG} ${DOCKER_IMAGE}:latest
+                """
+            }
+        }
+
+        stage('Push to Docker Hub') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    bat """
+                        echo %DOCKER_PASS% | docker login -u %DOCKER_USER% --password-stdin
+                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
+                        docker push ${DOCKER_IMAGE}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Deploy to k3s') {
+            steps {
+                withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
+                    bat """
+                        kubectl --kubeconfig="%KUBECONFIG%" apply -f deployment.yaml
+                        kubectl --kubeconfig="%KUBECONFIG%" set image deployment/learnk3s learnk3s=${DOCKER_IMAGE}:${IMAGE_TAG}
+                        kubectl --kubeconfig="%KUBECONFIG%" rollout status deployment/learnk3s --timeout=120s
+                    """
+                }
+            }
+        }
+
+        stage('Check Status') {
+            steps {
+                withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
+                    bat """
+                        kubectl --kubeconfig="%KUBECONFIG%" get pods
+                        echo.
+                        echo "✅ Access your app at: http://${PI_IP}:30081"
+                        echo "✅ Health check: http://${PI_IP}:30081/actuator/health"
+                    """
+                }
+            }
+        }
+    }
+}
